@@ -1,81 +1,95 @@
-# setfacl -m u:www-data:rx example.org
-- name: Grant www-data user access to the parent folder
-  acl:
-    path: "{{ webroot }}/.."
-    entity: www-data
-    etype: user
-    permissions: rx
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
+- block:
+  - name: Determine the users to give read access to the webroot
+    set_fact:
+      users_with_access: "{{ ['www-data'] + (['nagios'] if publicly_accessible == '0' else []) }}"
 
-# setfacl --recursive -m u:www-data:rx example.org/web
-- name: Grant www-data user access to the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: www-data
-    etype: user
-    permissions: rx
-    recursive: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
+  # setfacl -m u:www-data:rx -m u:nagios:rx example.org
+  - name: Grant {{ item }} access to the parent folder
+    acl:
+      path: "{{ webroot }}/.."
+      entity: "{{ item }}"
+      etype: user
+      permissions: rx
+      state: present
+      recalculate_mask: no_mask
+    loop: "{{ users_with_access }}"
 
-# setfacl --default --no-mask --recursive -m u:www-data:rx example.org/web
-- name: Set default ACLs for files under the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: www-data
-    etype: user
-    permissions: rx
-    recursive: yes
-    default: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
+  # setfacl --recursive -m u:www-data:rx -m u:nagios:rx example.org/web
+  - name: Grant {{ item }} access to the webroot
+    acl:
+      path: "{{ webroot }}"
+      entity: "{{ item }}"
+      etype: user
+      permissions: rx
+      recursive: yes
+      state: present
+      recalculate_mask: no_mask
+    loop: "{{ users_with_access }}"
 
-# setfacl --default --no-mask --recursive -m g::rwX example.org/web
-- name: Set default ACLs for files under the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: "{{ run_as_user }}"
-    etype: group
-    permissions: rwX
-    recursive: yes
-    default: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
+  # setfacl --default --no-mask --recursive -m u:www-data:rx -m u:nagios:rx example.org/web
+  - name: Set default ACLs for files under the webroot
+    acl:
+      path: "{{ webroot }}"
+      entity: "{{ item }}"
+      etype: user
+      permissions: rx
+      recursive: yes
+      default: yes
+      state: present
+      recalculate_mask: no_mask
+    loop: "{{ users_with_access }}"
 
-  # setfacl --no-mask --recursive -m g::rwX example.org/web
-- name: Set ACLs for files under the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: "{{ run_as_user }}"
-    etype: group
-    permissions: rwX
-    recursive: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
+  - name: Grant write access to templates_c to nagios if it exists
+    acl:
+      path: "{{ civicrm_files_path }}/templates_c"
+      entity: "nagios"
+      etype: user
+      permissions: rwX
+      recursive: yes
+      default: yes
+      state: present
+      recalculate_mask: no_mask
+    when: publicly_accessible == '0'
 
-  # setfacl --mask --recursive -m m::r-x example.org/web
-- name: Set default mask correctly
-  acl:
-    path: "{{ webroot }}"
-    etype: mask
-    permissions: rx
-    recursive: yes
-    state: present
-    recalculate_mask: mask
-  when: run_as_user != ansible_user
+  # setfacl --default --no-mask --recursive -m g::rwX example.org/web
+  - name: Set default ACLs for files under the webroot
+    acl:
+      path: "{{ webroot }}"
+      entity: "{{ run_as_user }}"
+      etype: group
+      permissions: rwX
+      recursive: yes
+      default: yes
+      state: present
+      recalculate_mask: no_mask
 
-- name: Set file owner
-  file:
-    path: "{{ webroot }}"
-    owner: "{{ run_as_user }}"
-    group: "{{ run_as_user }}"
-    recurse: yes
+    # setfacl --no-mask --recursive -m g::rwX example.org/web
+  - name: Set ACLs for files under the webroot
+    acl:
+      path: "{{ webroot }}"
+      entity: "{{ run_as_user }}"
+      etype: group
+      permissions: rwX
+      recursive: yes
+      state: present
+      recalculate_mask: no_mask
+
+    # setfacl --mask --recursive -m m::r-x example.org/web
+  - name: Set default mask correctly
+    acl:
+      path: "{{ webroot }}"
+      etype: mask
+      permissions: rx
+      recursive: yes
+      state: present
+      recalculate_mask: mask
+
+  - name: Set file owner
+    file:
+      path: "{{ webroot }}"
+      owner: "{{ run_as_user }}"
+      group: "{{ run_as_user }}"
+      recurse: yes
   when: run_as_user != ansible_user
 
 - name: Find all directories
