@@ -1,106 +1,152 @@
-# setfacl -m u:www-data:rx example.org
-- name: Grant www-data user access to the parent folder
-  acl:
-    path: "{{ webroot }}/.."
-    entity: www-data
-    etype: user
-    permissions: rx
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
+---
+# Permission model (when the site runs as its own user):
+#   run_as_user (PHP-FPM)  owner: rw files, rwx dirs
+#   run_as_user group      r files, rx dirs (setgid dirs keep group inherited)
+#   www-data (Apache)      x on dirs only; r on static assets, .htaccess and
+#                          public files dirs; no access to PHP or other code
+#   other                  nothing
+#
+# Apache never reads PHP files: mod_proxy_fcgi hands the path to PHP-FPM,
+# which opens it as run_as_user. Apache only stat()s them, and that needs
+# only x on the directories above them.
+#
+# Bulk changes use find + setfacl, because the acl module can't filter by
+# type or name, and looping it over every file is far too slow for a
+# Drupal tree. setfacl -m/-x are idempotent, so those tasks report
+# changed_when: false.
 
-# setfacl --recursive -m u:www-data:rx example.org/web
-- name: Grant www-data user access to the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: www-data
-    etype: user
-    permissions: rx
-    recursive: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
+- name: Build find expressions
+  ansible.builtin.set_fact:
+    # "( -path A -o -path B ) -prune -o", or "" when there are no public dirs.
+    _sp_public_prune: >-
+      {% if site_permissions_public_dirs | length %}( {% for d in site_permissions_public_dirs -%}
+      -path {{ (webroot ~ '/' ~ d) | quote }}{{ ' -o ' if not loop.last }}
+      {%- endfor %} ) -prune -o{% endif %}
+    _sp_static_regex: >-
+      .*(/({{ site_permissions_static_filenames | map('regex_escape') | join('|') }})|\.({{
+      site_permissions_static_extensions | map('regex_escape') | join('|') }}))$
 
-# setfacl --default --no-mask --recursive -m u:www-data:rx example.org/web
-- name: Set default ACLs for files under the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: www-data
-    etype: user
-    permissions: rx
-    recursive: yes
-    default: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
-
-# setfacl --default --no-mask --recursive -m g::rwX example.org/web
-- name: Set default ACLs for files under the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: "{{ run_as_user }}"
-    etype: group
-    permissions: rwX
-    recursive: yes
-    default: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
-
-  # setfacl --no-mask --recursive -m g::rwX example.org/web
-- name: Set ACLs for files under the webroot
-  acl:
-    path: "{{ webroot }}"
-    entity: "{{ run_as_user }}"
-    etype: group
-    permissions: rwX
-    recursive: yes
-    state: present
-    recalculate_mask: no_mask
-  when: run_as_user != ansible_user
-
-  # setfacl --mask --recursive -m m::r-x example.org/web
-- name: Set default mask correctly
-  acl:
-    path: "{{ webroot }}"
-    etype: mask
-    permissions: rx
-    recursive: yes
-    state: present
-    recalculate_mask: mask
-  when: run_as_user != ansible_user
-
-- name: Set file owner
-  file:
+- name: Set file owner and group
+  ansible.builtin.file:
     path: "{{ webroot }}"
     owner: "{{ run_as_user }}"
     group: "{{ run_as_user }}"
-    recurse: yes
+    recurse: true
   when: run_as_user != ansible_user
 
-- name: Find all directories
-  find:
-    paths: "{{ webroot }}"
-    file_type: directory
-  register: directories
+- name: Set setgid bit on directories
+  ansible.builtin.command: >
+    find {{ webroot | quote }} -type d ! -perm -2000
+    -exec chmod g+s {} + -print
+  register: _sp_setgid
+  changed_when: _sp_setgid.stdout | length > 0
 
-- name: Set sticky bit and execute on directories
-  file:
-    path: "{{ item.path }}"
-    mode: g+xs
-  with_items: "{{ directories.files }}"
+# --- Sites running as their own user: lock down with ACLs ----------------
 
-- name: Find all static assets
-  find:
-    paths: "{{ webroot }}"
-    patterns: '*.js,*.css,*.pdf,*.jpeg,*.jpg,*.gif,*.html,*.ico'
-  register: static_assets
+- name: Harden permissions for a site with its own PHP user
+  when: run_as_user != ansible_user
+  block:
+    # Apache only has to pass through the parent folder to reach the webroot.
+    - name: Grant www-data traverse-only access to the parent folder
+      ansible.posix.acl:
+        path: "{{ webroot }}/.."
+        entity: www-data
+        etype: user
+        permissions: x
+        state: present
 
-- debug:
-   var: static_assets
+    # Earlier versions of this role added a named-group entry for
+    # run_as_user. It duplicates the owning group, and setfacl adds its
+    # rwX to the mask, which would give the group write access again.
+    # Removing an entry that isn't there does nothing.
+    - name: Remove legacy named-group ACL entries (directories)
+      ansible.builtin.command: >
+        find {{ webroot | quote }} -type d
+        -exec setfacl -x g:{{ run_as_user }},d:g:{{ run_as_user }} {} +
+      changed_when: false
 
-- name: Make assets world-readable
-  file:
-    path: "{{ item.path }}"
-    mode: ugo+r
-  with_items: "{{ static_assets.files }}"
+    - name: Remove legacy named-group ACL entries (files)
+      ansible.builtin.command: >
+        find {{ webroot | quote }} -type f
+        -exec setfacl -x g:{{ run_as_user }} {} +
+      changed_when: false
+
+    # Use setfacl rather than chmod: on a file with an ACL, chmod's group
+    # bits change the mask, not the owning-group entry.
+    - name: Set base permissions on directories (owner rwx, group rx, other none)
+      ansible.builtin.command: >
+        find {{ webroot | quote }} -type d
+        -exec setfacl -m u::rwx,g::rx,o::-,d:u::rwx,d:g::rx,d:o::- {} +
+      changed_when: false
+
+    - name: Set base permissions on files (owner rw, group r, other none)
+      ansible.builtin.command: >
+        find {{ webroot | quote }} -type f
+        -exec setfacl -m u::rwX,g::rX,o::- {} +
+      changed_when: false
+
+    - name: Grant www-data traverse-only access to directories
+      ansible.builtin.command: >
+        find {{ webroot | quote }} {{ _sp_public_prune }} -type d
+        -exec setfacl -m u:www-data:x,d:u:www-data:x {} +
+      changed_when: false
+
+    - name: Grant www-data read access to static assets
+      ansible.builtin.command: >
+        find {{ webroot | quote }} -regextype posix-extended
+        {{ _sp_public_prune }} -type f -iregex {{ _sp_static_regex | quote }}
+        -exec setfacl -m u:www-data:r {} +
+      changed_when: false
+
+    - name: Remove www-data access from everything else (PHP, code, config)
+      ansible.builtin.command: >
+        find {{ webroot | quote }} -regextype posix-extended
+        {{ _sp_public_prune }} -type f ! -iregex {{ _sp_static_regex | quote }}
+        -exec setfacl -x u:www-data {} +
+      changed_when: false
+
+    # Public files directories: uploads can be any type, so Apache gets
+    # read access to every non-PHP file, and new files get it by default.
+    - name: Find public files directories
+      ansible.builtin.command: >
+        find {{ webroot | quote }} {{ _sp_public_prune }} -false
+      register: _sp_public_dirs_raw
+      changed_when: false
+      check_mode: false
+      when: _sp_public_prune | length > 0
+
+    - name: List public files directories found
+      ansible.builtin.set_fact:
+        _sp_public_dirs: "{{ _sp_public_dirs_raw.stdout_lines | default([]) }}"
+
+    - name: Grant www-data access to directories in public files dirs
+      ansible.builtin.command: >
+        find {{ item | quote }} -type d
+        -exec setfacl -m u:www-data:x,d:u:www-data:rx {} +
+      loop: "{{ _sp_public_dirs }}"
+      changed_when: false
+
+    - name: Grant www-data read access to non-PHP files in public files dirs
+      ansible.builtin.command: >
+        find {{ item | quote }} -type f ! -iname '*.php'
+        -exec setfacl -m u:www-data:r {} +
+      loop: "{{ _sp_public_dirs }}"
+      changed_when: false
+
+    - name: Remove www-data access from PHP files in public files dirs
+      ansible.builtin.command: >
+        find {{ item | quote }} -type f -iname '*.php'
+        -exec setfacl -x u:www-data {} +
+      loop: "{{ _sp_public_dirs }}"
+      changed_when: false
+
+# --- Sites running as the Ansible user: no ACLs, Apache reads via "other" ---
+
+- name: Make static assets world-readable
+  ansible.builtin.command: >
+    find {{ webroot | quote }} -regextype posix-extended
+    -type f -iregex {{ _sp_static_regex | quote }} ! -perm -0004
+    -exec chmod o+r {} + -print
+  register: _sp_world_readable
+  changed_when: _sp_world_readable.stdout | length > 0
+  when: run_as_user == ansible_user

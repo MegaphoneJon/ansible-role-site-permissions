@@ -1,0 +1,46 @@
+---
+# Apache (www-data) may read only these files outside the public files
+# directories. Everything else, including all PHP, is readable only by
+# run_as_user (PHP-FPM) and its group.
+site_permissions_static_extensions:
+  - css
+  - js
+  - map
+  - html
+  - htm
+  - pdf
+  - jpg
+  - jpeg
+  - png
+  - gif
+  - webp
+  - avif
+  - svg
+  - ico
+  - bmp
+  - woff
+  - woff2
+  - ttf
+  - otf
+  - eot
+  - mp3
+  - mp4
+  - ogg
+  - webm
+
+# Exact file names (anywhere under the webroot) that Apache may read.
+site_permissions_static_filenames:
+  - .htaccess
+  - robots.txt
+  - htpasswd
+
+# Directories, relative to the webroot, where users upload files or the
+# CMS writes generated assets. Apache can read every non-PHP file in
+# them, and a default ACL makes new files readable as they are created.
+# Patterns use find -path syntax, and "*" also matches "/".
+# Paths that don't exist are skipped.
+site_permissions_public_dirs:
+  - sites/*/files        # Drupal
+  - files                # Backdrop
+  - wp-content/uploads   # WordPress
+  - public               # Standalone
