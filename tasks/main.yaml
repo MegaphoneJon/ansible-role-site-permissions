@@ -33,9 +33,7 @@
       {% if site_permissions_public_dirs | length %}( {% for d in site_permissions_public_dirs -%}
       -regex {{ ((webroot ~ '/' ~ d).split('*') | map('regex_escape') | join('[^/]*')) | quote }}{{ ' -o ' if not loop.last }}
       {%- endfor %} ) -prune -o{% endif %}
-    _sp_static_regex: >-
-      .*(/({{ site_permissions_static_filenames | map('regex_escape') | join('|') }})|\.({{
-      site_permissions_static_extensions | map('regex_escape') | join('|') }}))$
+    _sp_static_regex: "{{ site_permissions_static_regex }}"
     _sp_deploy: "{{ deploy_user != run_as_user }}"
     # The tree to manage. With a deploy user it's the git root, when that
     # contains the webroot, so .git, vendor/ and .envrc are covered too.

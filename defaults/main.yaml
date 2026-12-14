@@ -34,6 +34,12 @@ site_permissions_static_filenames:
   - .htaccess
   - htpasswd
 
+# find -iregex (posix-extended) matching the static files above. Shared with
+# new-static-files.yml; not meant to be overridden.
+site_permissions_static_regex: >-
+  .*(/({{ site_permissions_static_filenames | map('regex_escape') | join('|') }})|\.({{
+  site_permissions_static_extensions | map('regex_escape') | join('|') }}))$
+
 # Directories, relative to the webroot, where users upload files or the
 # CMS writes generated assets. Apache can read every non-PHP file in
 # them, and a default ACL makes new files readable as they are created.

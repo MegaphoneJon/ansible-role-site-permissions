@@ -1,0 +1,25 @@
+---
+# Let Apache read static files that arrived since a marker file, without
+# running the whole role: for after a git pull or composer install.
+# Directories need nothing: new ones inherit www-data's x from the default
+# ACL that main.yaml puts on every directory. Only new files miss out.
+#
+# Uses the file's change time (-cnewer), not its modification time, so files
+# unpacked with old modification times (composer) are caught too.
+#
+# Call with:
+#   include_role: { name: site-permissions, tasks_from: new-static-files.yml }
+#   vars: { site_permissions_since: <path of a file created before the pull> }
+
+- name: Let Apache read new static files
+  ansible.builtin.command: >
+    find {{ webroot | quote }} -regextype posix-extended
+    -type f -cnewer {{ site_permissions_since | quote }}
+    -iregex {{ site_permissions_static_regex | quote }}
+    -print -exec {{ 'setfacl -m u:www-data:r' if run_as_user != ansible_user else 'chmod o+r' }} {} +
+  register: _sp_new_static
+  changed_when: _sp_new_static.stdout | length > 0
+  # setfacl needs the file's owner or root. With a deploy user, the deploy
+  # user owns the code, but using root keeps this working on any file.
+  become: "{{ run_as_user != ansible_user }}"
+  become_user: "{{ 'root' if deploy_user != run_as_user else run_as_user }}"
