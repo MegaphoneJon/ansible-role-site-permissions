@@ -44,3 +44,16 @@ site_permissions_public_dirs:
   - files                # Backdrop
   - wp-content/uploads   # WordPress
   - public               # Standalone
+
+# With a deploy user (see deploy_user), PHP can write only the public dirs
+# above and these. Apache gets no extra access to these. Paths are relative
+# to the webroot ("../" allowed) or absolute; "*" works as above. Paths
+# outside the managed tree (the git root, or the webroot without a git root
+# above it) are ignored, so "../private" can't reach a shared folder.
+site_permissions_private_writable_dirs:
+  - ../private             # Drupal 8+/Backdrop private files, common layout
+  - sites/*/private        # Drupal 7 private files
+  - private                # Standalone
+  - wp-content/cache       # WordPress page caches
+  - "{{ sqldumps_path }}"  # site-db-sync writes database dumps here
+  - "{{ civicrm_files_path | default('') }}"

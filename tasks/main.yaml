@@ -2,6 +2,15 @@
 # Permission model (when the site runs as its own user):
 #   run_as_user (PHP-FPM)  owner: rw files, rwx dirs
 #   run_as_user group      r files, rx dirs (setgid dirs keep group inherited)
+#
+# With a separate deploy user (deploy_user != run_as_user), the role manages
+# the whole git root, not just the webroot, and:
+#   deploy_user            owner of the code: rw files, rwx dirs
+#   run_as_user            owner of the PHP-writable dirs only; everywhere
+#                          else it reads through the owning group
+#   deploy_user's group    rw everywhere, via a named-group ACL (staff)
+#
+# In both cases:
 #   www-data (Apache)      x on dirs only; r on static assets, .htaccess and
 #                          public files dirs; no access to PHP or other code
 #   other                  nothing
@@ -27,6 +36,38 @@
     _sp_static_regex: >-
       .*(/({{ site_permissions_static_filenames | map('regex_escape') | join('|') }})|\.({{
       site_permissions_static_extensions | map('regex_escape') | join('|') }}))$
+    _sp_deploy: "{{ deploy_user != run_as_user }}"
+    # The tree to manage. With a deploy user it's the git root, when that
+    # contains the webroot, so .git, vendor/ and .envrc are covered too.
+    _sp_root: >-
+      {{ gitroot | regex_replace('/+$', '')
+         if (deploy_user != run_as_user and gitroot is defined
+             and (webroot ~ '/').startswith(gitroot | regex_replace('/+$', '') ~ '/'))
+         else webroot }}
+
+- name: Build find expressions for PHP-writable dirs
+  ansible.builtin.set_fact:
+    # Absolute regexes for the public and private writable dirs. Relative
+    # paths are prefixed with the webroot, "dir/../" is collapsed (two
+    # levels), and anything outside _sp_root is dropped.
+    _sp_writable_regexes: >-
+      {{ (site_permissions_public_dirs + site_permissions_private_writable_dirs)
+         | select
+         | map('regex_replace', '^(?!/)', webroot ~ '/')
+         | map('regex_replace', '/(?!\.\./)[^/]+/\.\./', '/')
+         | map('regex_replace', '/(?!\.\./)[^/]+/\.\./', '/')
+         | select('match', (_sp_root | regex_escape) ~ '/')
+         | map('regex_escape') | map('replace', '\*', '[^/]*')
+         | list }}
+    # Directories between _sp_root and the webroot, relative to _sp_root.
+    _sp_between: "{{ (webroot[_sp_root | length:] | trim('/')).split('/')[:-1] if _sp_root != webroot else [] }}"
+
+- name: Build the prune expression for PHP-writable dirs
+  ansible.builtin.set_fact:
+    _sp_writable_prune: >-
+      {% if _sp_writable_regexes | length %}( {% for r in _sp_writable_regexes -%}
+      -regex {{ r | quote }}{{ ' -o ' if not loop.last }}
+      {%- endfor %} ) -prune -o{% endif %}
 
 - name: Set file owner and group
   ansible.builtin.file:
@@ -34,11 +75,39 @@
     owner: "{{ run_as_user }}"
     group: "{{ run_as_user }}"
     recurse: true
-  when: run_as_user != ansible_user
+  when: run_as_user != ansible_user and not _sp_deploy
+
+# chown -h: never follow a symlink out of the tree.
+- name: Give the code to the deploy user (PHP reads it through the group)
+  ansible.builtin.command: >
+    find {{ _sp_root | quote }} -regextype posix-extended
+    {{ _sp_writable_prune }} ( ! -user {{ deploy_user }} -o ! -group {{ run_as_user }} )
+    -exec chown -h {{ deploy_user }}:{{ run_as_user }} {} + -print
+  register: _sp_code_owner
+  changed_when: _sp_code_owner.stdout | length > 0
+  when: _sp_deploy
+
+- name: Find PHP-writable directories
+  ansible.builtin.command: >
+    find {{ _sp_root | quote }} -regextype posix-extended
+    {{ _sp_writable_prune }} -false
+  register: _sp_writable_dirs_raw
+  changed_when: false
+  check_mode: false
+  when: _sp_deploy and _sp_writable_prune | length > 0
+
+- name: Give PHP ownership of its writable directories
+  ansible.builtin.command: >
+    find {{ item | quote }} ( ! -user {{ run_as_user }} -o ! -group {{ run_as_user }} )
+    -exec chown -h {{ run_as_user }}:{{ run_as_user }} {} + -print
+  loop: "{{ _sp_writable_dirs_raw.stdout_lines | default([]) }}"
+  register: _sp_writable_owner
+  changed_when: _sp_writable_owner.stdout | length > 0
+  when: _sp_deploy
 
 - name: Set setgid bit on directories
   ansible.builtin.command: >
-    find {{ webroot | quote }} -type d ! -perm -2000
+    find {{ _sp_root | quote }} -type d ! -perm -2000
     -exec chmod g+s {} + -print
   register: _sp_setgid
   changed_when: _sp_setgid.stdout | length > 0
@@ -57,19 +126,31 @@
         permissions: x
         state: present
 
+    # When the webroot is deeper than one level below the git root, Apache
+    # also has to pass through the folders in between.
+    - name: Grant www-data traverse-only access from the git root to the webroot
+      ansible.posix.acl:
+        path: "{{ ([_sp_root] + _sp_between[:item]) | join('/') }}"
+        entity: www-data
+        etype: user
+        permissions: x
+        state: present
+      loop: "{{ range(_sp_between | length + 1) | list }}"
+      when: _sp_root != webroot
+
     # Earlier versions of this role added a named-group entry for
     # run_as_user. It duplicates the owning group, and setfacl adds its
     # rwX to the mask, which would give the group write access again.
     # Removing an entry that isn't there does nothing.
     - name: Remove legacy named-group ACL entries (directories)
       ansible.builtin.command: >
-        find {{ webroot | quote }} -type d
+        find {{ _sp_root | quote }} -type d
         -exec setfacl -x g:{{ run_as_user }},d:g:{{ run_as_user }} {} +
       changed_when: false
 
     - name: Remove legacy named-group ACL entries (files)
       ansible.builtin.command: >
-        find {{ webroot | quote }} -type f
+        find {{ _sp_root | quote }} -type f
         -exec setfacl -x g:{{ run_as_user }} {} +
       changed_when: false
 
@@ -77,15 +158,52 @@
     # bits change the mask, not the owning-group entry.
     - name: Set base permissions on directories (owner rwx, group rx, other none)
       ansible.builtin.command: >
-        find {{ webroot | quote }} -type d
+        find {{ _sp_root | quote }} -type d
         -exec setfacl -m u::rwx,g::rx,o::-,d:u::rwx,d:g::rx,d:o::- {} +
       changed_when: false
 
     - name: Set base permissions on files (owner rw, group r, other none)
       ansible.builtin.command: >
-        find {{ webroot | quote }} -type f
+        find {{ _sp_root | quote }} -type f
         -exec setfacl -m u::rwX,g::rX,o::- {} +
       changed_when: false
+
+    # Staff (members of the deploy user's group) can write everywhere. The
+    # ACL mask becomes rwx, but the owning group (run_as_user) keeps only
+    # its own g::rx entry, so PHP still can't write the code.
+    - name: Grant staff write access to directories
+      ansible.builtin.command: >
+        find {{ _sp_root | quote }} -type d
+        -exec setfacl -m g:{{ deploy_user }}:rwx,d:g:{{ deploy_user }}:rwx {} +
+      changed_when: false
+      when: _sp_deploy
+
+    - name: Grant staff write access to files
+      ansible.builtin.command: >
+        find {{ _sp_root | quote }} -type f
+        -exec setfacl -m g:{{ deploy_user }}:rwX {} +
+      changed_when: false
+      when: _sp_deploy
+
+    # CLI tools run by the deploy user or staff (cv, drush, wp during
+    # upgrades) can create files in PHP's writable dirs: logs, compiled
+    # templates, aggregates. Those belong to whoever ran the tool, so give
+    # PHP its own ACL entry, inherited by new files, to keep write access.
+    - name: Keep PHP's writable dirs writable for PHP (directories)
+      ansible.builtin.command: >
+        find {{ item | quote }} -type d
+        -exec setfacl -m u:{{ run_as_user }}:rwx,d:u:{{ run_as_user }}:rwx {} +
+      loop: "{{ _sp_writable_dirs_raw.stdout_lines | default([]) }}"
+      changed_when: false
+      when: _sp_deploy
+
+    - name: Keep PHP's writable dirs writable for PHP (files)
+      ansible.builtin.command: >
+        find {{ item | quote }} -type f
+        -exec setfacl -m u:{{ run_as_user }}:rwX {} +
+      loop: "{{ _sp_writable_dirs_raw.stdout_lines | default([]) }}"
+      changed_when: false
+      when: _sp_deploy
 
     - name: Grant www-data traverse-only access to directories
       ansible.builtin.command: >
