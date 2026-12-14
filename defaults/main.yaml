@@ -27,17 +27,17 @@ site_permissions_static_extensions:
   - mp4
   - ogg
   - webm
+  - txt
 
 # Exact file names (anywhere under the webroot) that Apache may read.
 site_permissions_static_filenames:
   - .htaccess
-  - robots.txt
   - htpasswd
 
 # Directories, relative to the webroot, where users upload files or the
 # CMS writes generated assets. Apache can read every non-PHP file in
 # them, and a default ACL makes new files readable as they are created.
-# Patterns use find -path syntax, and "*" also matches "/".
+# "*" matches within a single path segment (it never matches "/").
 # Paths that don't exist are skipped.
 site_permissions_public_dirs:
   - sites/*/files        # Drupal
