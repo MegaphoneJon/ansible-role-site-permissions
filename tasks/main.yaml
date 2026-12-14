@@ -17,10 +17,12 @@
 
 - name: Build find expressions
   ansible.builtin.set_fact:
-    # "( -path A -o -path B ) -prune -o", or "" when there are no public dirs.
+    # "( -regex A -o -regex B ) -prune -o", or "" when there are no public
+    # dirs. Each "*" becomes "[^/]*", so it matches one path segment only.
+    # Needs -regextype posix-extended earlier in the find command.
     _sp_public_prune: >-
       {% if site_permissions_public_dirs | length %}( {% for d in site_permissions_public_dirs -%}
-      -path {{ (webroot ~ '/' ~ d) | quote }}{{ ' -o ' if not loop.last }}
+      -regex {{ ((webroot ~ '/' ~ d).split('*') | map('regex_escape') | join('[^/]*')) | quote }}{{ ' -o ' if not loop.last }}
       {%- endfor %} ) -prune -o{% endif %}
     _sp_static_regex: >-
       .*(/({{ site_permissions_static_filenames | map('regex_escape') | join('|') }})|\.({{
@@ -87,7 +89,8 @@
 
     - name: Grant www-data traverse-only access to directories
       ansible.builtin.command: >
-        find {{ webroot | quote }} {{ _sp_public_prune }} -type d
+        find {{ webroot | quote }} -regextype posix-extended
+        {{ _sp_public_prune }} -type d
         -exec setfacl -m u:www-data:x,d:u:www-data:x {} +
       changed_when: false
 
@@ -109,7 +112,8 @@
     # read access to every non-PHP file, and new files get it by default.
     - name: Find public files directories
       ansible.builtin.command: >
-        find {{ webroot | quote }} {{ _sp_public_prune }} -false
+        find {{ webroot | quote }} -regextype posix-extended
+        {{ _sp_public_prune }} -false
       register: _sp_public_dirs_raw
       changed_when: false
       check_mode: false
