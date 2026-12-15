@@ -10,7 +10,11 @@
 #                          else it reads through the owning group
 #   deploy_user's group    rw everywhere, via a named-group ACL (staff)
 #
-# In both cases:
+# On dev sites (env == 'Dev'), the group gets write access everywhere, so
+# developers in run_as_user's group can edit and commit as themselves.
+# Default ACLs keep files they create writable for PHP, and the reverse.
+#
+# In all cases:
 #   www-data (Apache)      x on dirs only; r on static assets, .htaccess and
 #                          public files dirs; no access to PHP or other code
 #   other                  nothing
@@ -35,11 +39,15 @@
       {%- endfor %} ) -prune -o{% endif %}
     _sp_static_regex: "{{ site_permissions_static_regex }}"
     _sp_deploy: "{{ deploy_user != run_as_user }}"
-    # The tree to manage. With a deploy user it's the git root, when that
-    # contains the webroot, so .git, vendor/ and .envrc are covered too.
+    # Group permissions for the base ACLs below: rw on dev sites.
+    _sp_group_dir: "{{ 'rwx' if env == 'Dev' else 'rx' }}"
+    _sp_group_file: "{{ 'rwX' if env == 'Dev' else 'rX' }}"
+    # The tree to manage. With a deploy user or on a dev site it's the git
+    # root, when that contains the webroot, so .git, vendor/ and .envrc are
+    # covered too.
     _sp_root: >-
       {{ gitroot | regex_replace('/+$', '')
-         if (deploy_user != run_as_user and gitroot is defined
+         if ((deploy_user != run_as_user or env == 'Dev') and gitroot is defined
              and (webroot ~ '/').startswith(gitroot | regex_replace('/+$', '') ~ '/'))
          else webroot }}
 
@@ -69,7 +77,7 @@
 
 - name: Set file owner and group
   ansible.builtin.file:
-    path: "{{ webroot }}"
+    path: "{{ _sp_root }}"
     owner: "{{ run_as_user }}"
     group: "{{ run_as_user }}"
     recurse: true
@@ -154,16 +162,16 @@
 
     # Use setfacl rather than chmod: on a file with an ACL, chmod's group
     # bits change the mask, not the owning-group entry.
-    - name: Set base permissions on directories (owner rwx, group rx, other none)
+    - name: Set base permissions on directories (owner rwx, group rx or rwx on dev, other none)
       ansible.builtin.command: >
         find {{ _sp_root | quote }} -type d
-        -exec setfacl -m u::rwx,g::rx,o::-,d:u::rwx,d:g::rx,d:o::- {} +
+        -exec setfacl -m u::rwx,g::{{ _sp_group_dir }},o::-,d:u::rwx,d:g::{{ _sp_group_dir }},d:o::- {} +
       changed_when: false
 
-    - name: Set base permissions on files (owner rw, group r, other none)
+    - name: Set base permissions on files (owner rw, group r or rw on dev, other none)
       ansible.builtin.command: >
         find {{ _sp_root | quote }} -type f
-        -exec setfacl -m u::rwX,g::rX,o::- {} +
+        -exec setfacl -m u::rwX,g::{{ _sp_group_file }},o::- {} +
       changed_when: false
 
     # Staff (members of the deploy user's group) can write everywhere. The
@@ -270,3 +278,29 @@
   register: _sp_world_readable
   changed_when: _sp_world_readable.stdout | length > 0
   when: run_as_user == ansible_user
+
+# Dev sites: developers and PHP both commit, so git must create objects
+# writable by the group, whoever makes the commit.
+# setfacl's X above adds execute for the owner to any file with an execute
+# bit anywhere, e.g. a stray group x. On dev that shows up as mode changes
+# in git status, so put back what git has recorded for non-executable files.
+- name: Clear execute bits that git doesn't track (dev sites)
+  ansible.builtin.shell: >
+    git -c safe.directory='*' -c core.quotePath=false diff --summary
+    | sed -n 's/^ mode change 100644 => 100755 //p'
+    | xargs -r -d '\n' chmod -c a-x --
+  args:
+    chdir: "{{ gitroot }}"
+  register: _sp_git_modes
+  changed_when: _sp_git_modes.stdout | length > 0
+  when: env == 'Dev' and gitroot is defined and gitroot | length > 0
+
+- name: Let the whole group write new git objects (dev sites)
+  community.general.git_config:
+    name: core.sharedRepository
+    value: group
+    scope: local
+    repo: "{{ gitroot }}"
+  become: true
+  become_user: "{{ run_as_user }}"
+  when: env == 'Dev' and run_as_user != ansible_user and gitroot is defined and gitroot | length > 0
