@@ -289,20 +289,8 @@
   changed_when: _sp_world_readable.stdout | length > 0
   when: run_as_user == ansible_user
 
-# Earlier versions of this role used setfacl's X, which made new files
-# executable (see the top of this file). git sees that as a mode change,
-# and the git module then refuses to pull. Put back what git has recorded
-# for non-executable files.
 - name: Clear execute bits that git doesn't track
-  ansible.builtin.shell: >
-    git -c safe.directory='*' -c core.quotePath=false diff --summary
-    | sed -n 's/^ mode change 100644 => 100755 //p'
-    | xargs -r -d '\n' chmod -c a-x --
-  args:
-    chdir: "{{ gitroot }}"
-  register: _sp_git_modes
-  changed_when: _sp_git_modes.stdout | length > 0
-  when: gitroot is defined and gitroot | length > 0
+  ansible.builtin.include_tasks: git-exec-bits.yml
 
 # Dev sites: developers and PHP both commit, so git must create objects
 # writable by the group, whoever makes the commit.

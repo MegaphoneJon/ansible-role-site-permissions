@@ -1,0 +1,50 @@
+---
+# Dev sites only: keep the tree writable for the site's group without
+# running the whole role, e.g. before an upgrade. main.yaml sets setgid and
+# default ACLs on every directory, so files created later are already in
+# the group and group-writable; this only fixes what slipped through (files
+# from before the first dev-mode run, or copied in with their own modes).
+# One read-only pass over the tree, changing only the paths it prints.
+#
+# Group bits checked by -perm are the ACL mask on files with an ACL. On
+# dev sites the only named entry is www-data's, which never has w, so a
+# mask without w means the owning group can't write.
+#
+# Call with:
+#   include_role: { name: site-permissions, tasks_from: dev-group-write.yml }
+
+- name: Refuse to loosen permissions outside dev sites
+  ansible.builtin.assert:
+    that: env == 'Dev'
+    fail_msg: dev-group-write.yml makes the code group-writable; it's for dev sites only.
+    quiet: true
+
+- name: Find the tree to check
+  ansible.builtin.set_fact:
+    _sp_dev_root: >-
+      {{ gitroot | regex_replace('/+$', '')
+         if (gitroot is defined and gitroot | length > 0
+             and (webroot ~ '/').startswith(gitroot | regex_replace('/+$', '') ~ '/'))
+         else webroot }}
+
+# Three independent checks per path, joined with find's "," operator:
+# wrong group; directory without group rwx or setgid; file without group w
+# (rwx where the owner has execute, as in main.yaml, else rw).
+- name: Make paths that slipped through group-writable
+  ansible.builtin.command: >
+    find {{ _sp_dev_root | quote }}
+    ( ! -group {{ run_as_user }} -print -exec chgrp -h {{ run_as_user }} {} + ) ,
+    ( -type d ! -perm -2070 -print
+      -exec setfacl -m g::rwx,d:g::rwx {} + -exec chmod g+s {} + ) ,
+    ( -type f ! -perm -g+w -print
+      ( -perm -u+x -exec setfacl -m g::rwx {} + -o -exec setfacl -m g::rw {} + ) )
+  register: _sp_dev_fixed
+  changed_when: _sp_dev_fixed.stdout | length > 0
+  become: true
+  when: run_as_user != ansible_user
+
+- name: Clear execute bits that git doesn't track
+  ansible.builtin.include_tasks: git-exec-bits.yml
+  args:
+    apply:
+      become: true
