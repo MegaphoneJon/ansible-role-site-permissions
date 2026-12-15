@@ -23,6 +23,13 @@
 # which opens it as run_as_user. Apache only stat()s them, and that needs
 # only x on the directories above them.
 #
+# Files get execute only where the owner already has it, which is the bit
+# git tracks: "find -perm -u+x" picks the permissions, never setfacl's X.
+# X also counts the group bits, which on a file with an ACL show the mask.
+# New files inherit x entries from the directories' default ACLs (d:g::rx,
+# d:u:www-data:x), and any later setfacl call recalculates the mask to
+# include them, so X would make every new file executable.
+#
 # Bulk changes use find + setfacl, because the acl module can't filter by
 # type or name, and looping it over every file is far too slow for a
 # Drupal tree. setfacl -m/-x are idempotent, so those tasks report
@@ -41,7 +48,7 @@
     _sp_deploy: "{{ deploy_user != run_as_user }}"
     # Group permissions for the base ACLs below: rw on dev sites.
     _sp_group_dir: "{{ 'rwx' if env == 'Dev' else 'rx' }}"
-    _sp_group_file: "{{ 'rwX' if env == 'Dev' else 'rX' }}"
+    _sp_group_file: "{{ 'rw' if env == 'Dev' else 'r' }}"
     # The tree to manage. With a deploy user or on a dev site it's the git
     # root, when that contains the webroot, so .git, vendor/ and .envrc are
     # covered too.
@@ -146,7 +153,7 @@
 
     # Earlier versions of this role added a named-group entry for
     # run_as_user. It duplicates the owning group, and setfacl adds its
-    # rwX to the mask, which would give the group write access again.
+    # permissions to the mask, which would give the group write access again.
     # Removing an entry that isn't there does nothing.
     - name: Remove legacy named-group ACL entries (directories)
       ansible.builtin.command: >
@@ -168,10 +175,11 @@
         -exec setfacl -m u::rwx,g::{{ _sp_group_dir }},o::-,d:u::rwx,d:g::{{ _sp_group_dir }},d:o::- {} +
       changed_when: false
 
-    - name: Set base permissions on files (owner rw, group r or rw on dev, other none)
+    - name: Set base permissions on files (owner rw, group r or rw on dev, other none; x kept where the owner has it)
       ansible.builtin.command: >
         find {{ _sp_root | quote }} -type f
-        -exec setfacl -m u::rwX,g::{{ _sp_group_file }},o::- {} +
+        ( -perm -u+x -exec setfacl -m u::rwx,g::{{ _sp_group_file }}x,o::- {} +
+        -o -exec setfacl -m u::rw,g::{{ _sp_group_file }},o::- {} + )
       changed_when: false
 
     # Staff (members of the deploy user's group) can write everywhere. The
@@ -187,7 +195,8 @@
     - name: Grant staff write access to files
       ansible.builtin.command: >
         find {{ _sp_root | quote }} -type f
-        -exec setfacl -m g:{{ deploy_user }}:rwX {} +
+        ( -perm -u+x -exec setfacl -m g:{{ deploy_user }}:rwx {} +
+        -o -exec setfacl -m g:{{ deploy_user }}:rw {} + )
       changed_when: false
       when: _sp_deploy
 
@@ -206,7 +215,8 @@
     - name: Keep PHP's writable dirs writable for PHP (files)
       ansible.builtin.command: >
         find {{ item | quote }} -type f
-        -exec setfacl -m u:{{ run_as_user }}:rwX {} +
+        ( -perm -u+x -exec setfacl -m u:{{ run_as_user }}:rwx {} +
+        -o -exec setfacl -m u:{{ run_as_user }}:rw {} + )
       loop: "{{ _sp_writable_dirs_raw.stdout_lines | default([]) }}"
       changed_when: false
       when: _sp_deploy
@@ -279,12 +289,11 @@
   changed_when: _sp_world_readable.stdout | length > 0
   when: run_as_user == ansible_user
 
-# Dev sites: developers and PHP both commit, so git must create objects
-# writable by the group, whoever makes the commit.
-# setfacl's X above adds execute for the owner to any file with an execute
-# bit anywhere, e.g. a stray group x. On dev that shows up as mode changes
-# in git status, so put back what git has recorded for non-executable files.
-- name: Clear execute bits that git doesn't track (dev sites)
+# Earlier versions of this role used setfacl's X, which made new files
+# executable (see the top of this file). git sees that as a mode change,
+# and the git module then refuses to pull. Put back what git has recorded
+# for non-executable files.
+- name: Clear execute bits that git doesn't track
   ansible.builtin.shell: >
     git -c safe.directory='*' -c core.quotePath=false diff --summary
     | sed -n 's/^ mode change 100644 => 100755 //p'
@@ -293,8 +302,10 @@
     chdir: "{{ gitroot }}"
   register: _sp_git_modes
   changed_when: _sp_git_modes.stdout | length > 0
-  when: env == 'Dev' and gitroot is defined and gitroot | length > 0
+  when: gitroot is defined and gitroot | length > 0
 
+# Dev sites: developers and PHP both commit, so git must create objects
+# writable by the group, whoever makes the commit.
 - name: Let the whole group write new git objects (dev sites)
   community.general.git_config:
     name: core.sharedRepository
