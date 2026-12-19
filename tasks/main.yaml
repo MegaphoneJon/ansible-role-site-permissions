@@ -17,7 +17,8 @@
 # In all cases:
 #   www-data (Apache)      x on dirs only; r on static assets, .htaccess and
 #                          public files dirs; no access to PHP or other code
-#   other                  nothing
+#   other                  r on non-PHP files in public files dirs (see
+#                          below); nothing elsewhere
 #
 # Apache never reads PHP files: mod_proxy_fcgi hands the path to PHP-FPM,
 # which opens it as run_as_user. Apache only stat()s them, and that needs
@@ -244,6 +245,15 @@
 
     # Public files directories: uploads can be any type, so Apache gets
     # read access to every non-PHP file, and new files get it by default.
+    #
+    # Other gets read access here too. PHP moves an upload into place by
+    # renaming it from its temp dir, so the file keeps the ACL it was
+    # created with and never inherits www-data's default entry. The CMS
+    # then chmods it to match the directory (WordPress: the directory's
+    # mode & 0666; Drupal: file_chmod_file), so with o::rx on the directory
+    # the file gets o::r and Apache reads it through "other". Other local
+    # users still can't reach these files: every directory above them has
+    # o::-, and only www-data has its own x entries to pass through.
     - name: Find public files directories
       ansible.builtin.command: >
         find {{ webroot | quote }} -regextype posix-extended
@@ -257,24 +267,24 @@
       ansible.builtin.set_fact:
         _sp_public_dirs: "{{ _sp_public_dirs_raw.stdout_lines | default([]) }}"
 
-    - name: Grant www-data access to directories in public files dirs
+    - name: Grant www-data and other access to directories in public files dirs
       ansible.builtin.command: >
         find {{ item | quote }} -type d
-        -exec setfacl -m u:www-data:x,d:u:www-data:rx {} +
+        -exec setfacl -m u:www-data:x,d:u:www-data:rx,o::rx,d:o::rx {} +
       loop: "{{ _sp_public_dirs }}"
       changed_when: false
 
-    - name: Grant www-data read access to non-PHP files in public files dirs
+    - name: Grant www-data and other read access to non-PHP files in public files dirs
       ansible.builtin.command: >
         find {{ item | quote }} -type f ! -iname '*.php'
-        -exec setfacl -m u:www-data:r {} +
+        -exec setfacl -m u:www-data:r,o::r {} +
       loop: "{{ _sp_public_dirs }}"
       changed_when: false
 
-    - name: Remove www-data access from PHP files in public files dirs
+    - name: Remove www-data and other access from PHP files in public files dirs
       ansible.builtin.command: >
         find {{ item | quote }} -type f -iname '*.php'
-        -exec setfacl -x u:www-data {} +
+        -exec setfacl -x u:www-data {} + -exec setfacl -m o::- {} +
       loop: "{{ _sp_public_dirs }}"
       changed_when: false
 
